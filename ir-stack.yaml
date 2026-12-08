@@ -1,0 +1,427 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Cloud Security IR lab - vulnerable S3 bucket + open security group, SNS alerting,
+  alert Lambda, and two auto-remediation playbooks. SANDBOX ONLY, fake data only.
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Description: Email address that receives alerts (confirm the SNS subscription).
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC in which the intentionally vulnerable security group is created.
+  AutoRemediate:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: "false = alert only. true = alert and auto-fix (playbooks enabled)."
+
+Conditions:
+  Remediate: !Equals [!Ref AutoRemediate, "true"]
+
+Resources:
+  # ---------------- Vulnerable resources (simulated incidents) ----------------
+  VulnerableBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        BlockPublicPolicy: false
+        IgnorePublicAcls: false
+        RestrictPublicBuckets: false
+      Tags:
+        - Key: data-class
+          Value: simulated-confidential
+
+  VulnerableBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref VulnerableBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: PublicRead
+            Effect: Allow
+            Principal: "*"
+            Action: s3:GetObject
+            Resource: !Sub "${VulnerableBucket.Arn}/*"
+
+  VulnerableSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: INTENTIONALLY VULNERABLE - SSH open to the world (IR lab)
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+
+  # ---------------- Alerting ----------------
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: Cloud IR Alerts
+
+  AlertSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  AlertRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: publish-alerts
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertTopic
+
+  AlertFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 30
+      Role: !GetAtt AlertRole.Arn
+      Environment:
+        Variables:
+          TOPIC_ARN: !Ref AlertTopic
+      Code:
+        ZipFile: |
+          import json, os, boto3
+          sns = boto3.client("sns")
+          SEV = {
+              "StopLogging": "CRITICAL", "DeleteTrail": "CRITICAL",
+              "CreateAccessKey": "HIGH", "AttachUserPolicy": "HIGH",
+              "PutUserPolicy": "HIGH", "PutBucketPolicy": "HIGH",
+              "PutBucketAcl": "HIGH", "DeleteBucketPublicAccessBlock": "HIGH",
+              "AuthorizeSecurityGroupIngress": "MEDIUM",
+          }
+          def handler(event, context):
+              d = event.get("detail", {})
+              ident = d.get("userIdentity", {})
+              name = d.get("eventName")
+              msg = {
+                  "severity": SEV.get(name, "LOW"),
+                  "event": name,
+                  "service": d.get("eventSource"),
+                  "actor": ident.get("arn") or ident.get("type"),
+                  "sourceIp": d.get("sourceIPAddress"),
+                  "region": d.get("awsRegion"),
+                  "time": d.get("eventTime"),
+                  "request": d.get("requestParameters"),
+                  "errorCode": d.get("errorCode"),
+                  "next": "Follow the IR runbook section for this event type",
+              }
+              sns.publish(
+                  TopicArn=os.environ["TOPIC_ARN"],
+                  Subject=("[%s] Suspicious AWS API call: %s" % (msg["severity"], name))[:100],
+                  Message=json.dumps(msg, indent=2, default=str),
+              )
+              return msg
+
+  AlertRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Alert on suspicious / risky API calls
+      State: ENABLED
+      EventPattern:
+        detail-type: ["AWS API Call via CloudTrail"]
+        detail:
+          eventName:
+            - PutBucketPolicy
+            - PutBucketAcl
+            - DeleteBucketPublicAccessBlock
+            - AuthorizeSecurityGroupIngress
+            - CreateAccessKey
+            - AttachUserPolicy
+            - PutUserPolicy
+            - StopLogging
+            - DeleteTrail
+      Targets:
+        - Id: alert
+          Arn: !GetAtt AlertFunction.Arn
+
+  AlertPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref AlertFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt AlertRule.Arn
+
+  # ---------------- Playbook 1: S3 public exposure ----------------
+  S3PlaybookRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: s3-remediation
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetBucketPolicy
+                  - s3:GetBucketAcl
+                  - s3:PutBucketAcl
+                  - s3:GetBucketPublicAccessBlock
+                  - s3:PutBucketPublicAccessBlock
+                  - s3:GetBucketTagging
+                  - s3:PutBucketTagging
+                Resource: arn:aws:s3:::*
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertTopic
+
+  S3PlaybookFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 60
+      Role: !GetAtt S3PlaybookRole.Arn
+      Environment:
+        Variables:
+          TOPIC_ARN: !Ref AlertTopic
+          SELF_ROLE: !Ref S3PlaybookRole
+      Code:
+        ZipFile: |
+          import json, os, boto3
+          from botocore.exceptions import ClientError
+          s3 = boto3.client("s3")
+          sns = boto3.client("sns")
+          PUBLIC = (
+              "http://acs.amazonaws.com/groups/global/AllUsers",
+              "http://acs.amazonaws.com/groups/global/AuthenticatedUsers",
+          )
+          PAB = dict(BlockPublicAcls=True, IgnorePublicAcls=True,
+                     BlockPublicPolicy=True, RestrictPublicBuckets=True)
+          def handler(event, context):
+              d = event["detail"]
+              actor = str(d.get("userIdentity", {}).get("arn", ""))
+              if os.environ["SELF_ROLE"] in actor:
+                  return "skip: own action"
+              b = d["requestParameters"]["bucketName"]
+              acts = []
+              try:
+                  pol = s3.get_bucket_policy(Bucket=b)["Policy"]
+              except ClientError:
+                  pol = None
+              try:
+                  cur = s3.get_public_access_block(Bucket=b)["PublicAccessBlockConfiguration"]
+              except ClientError:
+                  cur = {}
+              if cur != PAB:
+                  s3.put_public_access_block(Bucket=b, PublicAccessBlockConfiguration=PAB)
+                  acts.append("Enabled all 4 Block Public Access settings")
+              try:
+                  grants = s3.get_bucket_acl(Bucket=b)["Grants"]
+                  if any(g["Grantee"].get("URI") in PUBLIC for g in grants):
+                      s3.put_bucket_acl(Bucket=b, ACL="private")
+                      acts.append("Reset public ACL to private")
+              except ClientError as e:
+                  acts.append("ACL step skipped: " + e.response["Error"]["Code"])
+              if not any(not a.startswith("ACL step skipped") for a in acts):
+                  return "already compliant"
+              try:
+                  tags = s3.get_bucket_tagging(Bucket=b)["TagSet"]
+              except ClientError:
+                  tags = []
+              tags = [t for t in tags if t["Key"] != "ir-status"]
+              tags.append({"Key": "ir-status", "Value": "contained"})
+              s3.put_bucket_tagging(Bucket=b, Tagging={"TagSet": tags})
+              sns.publish(
+                  TopicArn=os.environ["TOPIC_ARN"],
+                  Subject=("[AUTO-REMEDIATED] S3 public exposure: " + b)[:100],
+                  Message=json.dumps({
+                      "bucket": b, "trigger": d["eventName"], "actor": actor,
+                      "actions": acts,
+                      "previousPolicy": json.loads(pol) if pol else None,
+                      "next": "Analyse exposure window and data access (runbook IR-001)",
+                  }, indent=2, default=str),
+              )
+              return acts
+
+  S3PlaybookRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Playbook 1 - remediate public S3 exposure
+      State: !If [Remediate, ENABLED, DISABLED]
+      EventPattern:
+        detail-type: ["AWS API Call via CloudTrail"]
+        detail:
+          eventSource: [s3.amazonaws.com]
+          eventName:
+            - PutBucketPolicy
+            - PutBucketAcl
+            - DeleteBucketPublicAccessBlock
+      Targets:
+        - Id: s3-playbook
+          Arn: !GetAtt S3PlaybookFunction.Arn
+
+  S3PlaybookPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref S3PlaybookFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt S3PlaybookRule.Arn
+
+  S3PlaybookFailureConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref S3PlaybookFunction
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 1
+      DestinationConfig:
+        OnFailure:
+          Destination: !Ref AlertTopic
+
+  # ---------------- Playbook 2: open security group ----------------
+  SGPlaybookRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: sg-remediation
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeSecurityGroups
+                  - ec2:RevokeSecurityGroupIngress
+                  - ec2:CreateTags
+                Resource: "*"
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertTopic
+
+  SGPlaybookFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 60
+      Role: !GetAtt SGPlaybookRole.Arn
+      Environment:
+        Variables:
+          TOPIC_ARN: !Ref AlertTopic
+          SELF_ROLE: !Ref SGPlaybookRole
+      Code:
+        ZipFile: |
+          import json, os, boto3
+          ec2 = boto3.client("ec2")
+          sns = boto3.client("sns")
+          SAFE = (80, 443)
+          def risky(p):
+              if p["IpProtocol"] == "-1":
+                  return True
+              return not (p.get("FromPort") == p.get("ToPort") and p.get("FromPort") in SAFE)
+          def handler(event, context):
+              d = event["detail"]
+              actor = str(d.get("userIdentity", {}).get("arn", ""))
+              if os.environ["SELF_ROLE"] in actor:
+                  return "skip: own action"
+              gid = d["requestParameters"]["groupId"]
+              sg = ec2.describe_security_groups(GroupIds=[gid])["SecurityGroups"][0]
+              revoke = []
+              for p in sg["IpPermissions"]:
+                  if not risky(p):
+                      continue
+                  v4 = [r for r in p.get("IpRanges", []) if r["CidrIp"] == "0.0.0.0/0"]
+                  v6 = [r for r in p.get("Ipv6Ranges", []) if r["CidrIpv6"] == "::/0"]
+                  if not (v4 or v6):
+                      continue
+                  q = {"IpProtocol": p["IpProtocol"]}
+                  if "FromPort" in p:
+                      q["FromPort"] = p["FromPort"]
+                      q["ToPort"] = p["ToPort"]
+                  if v4:
+                      q["IpRanges"] = [{"CidrIp": r["CidrIp"]} for r in v4]
+                  if v6:
+                      q["Ipv6Ranges"] = [{"CidrIpv6": r["CidrIpv6"]} for r in v6]
+                  revoke.append(q)
+              if not revoke:
+                  return "already compliant"
+              ec2.revoke_security_group_ingress(GroupId=gid, IpPermissions=revoke)
+              ec2.create_tags(Resources=[gid], Tags=[{"Key": "ir-status", "Value": "contained"}])
+              sns.publish(
+                  TopicArn=os.environ["TOPIC_ARN"],
+                  Subject=("[AUTO-REMEDIATED] Open security group: " + gid)[:100],
+                  Message=json.dumps({
+                      "securityGroup": gid, "actor": actor,
+                      "revokedRules": revoke,
+                      "next": "Review flow logs and instance logs (runbook IR-002)",
+                  }, indent=2, default=str),
+              )
+              return revoke
+
+  SGPlaybookRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Playbook 2 - revoke world-open security group rules
+      State: !If [Remediate, ENABLED, DISABLED]
+      EventPattern:
+        detail-type: ["AWS API Call via CloudTrail"]
+        detail:
+          eventSource: [ec2.amazonaws.com]
+          eventName: [AuthorizeSecurityGroupIngress]
+      Targets:
+        - Id: sg-playbook
+          Arn: !GetAtt SGPlaybookFunction.Arn
+
+  SGPlaybookPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref SGPlaybookFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt SGPlaybookRule.Arn
+
+  SGPlaybookFailureConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref SGPlaybookFunction
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 1
+      DestinationConfig:
+        OnFailure:
+          Destination: !Ref AlertTopic
+
+Outputs:
+  AlertTopicArn:
+    Value: !Ref AlertTopic
+  VulnerableBucketName:
+    Value: !Ref VulnerableBucket
+  VulnerableSecurityGroupId:
+    Value: !GetAtt VulnerableSecurityGroup.GroupId
